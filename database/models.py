@@ -401,9 +401,14 @@ class User(Base):
 
     username = Column(String(100), unique=True, nullable=False, index=True)
     email = Column(String(150), unique=True, nullable=False, index=True)
-    hashed_password = Column(String(255), nullable=False)
+    # Nullable because Google-only accounts have no local password.
+    hashed_password = Column(String(255), nullable=True)
 
     # "local" for username/password accounts, "google" for OAuth accounts
     auth_provider = Column(String(50), default="local")
+
+    # Google's stable "sub" claim, used to look up Google-authenticated
+    # users. Nullable/unique so local accounts simply leave it empty.
+    google_id = Column(String(255), unique=True, nullable=True, index=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())

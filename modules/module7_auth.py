@@ -1,14 +1,15 @@
 import os
-import hashlib
-import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr
 from jose import JWTError, jwt
+from google.oauth2 import id_token as google_id_token
+from google.auth.transport import requests as google_requests
 
 from database.connection import get_db
 from database.models import User
@@ -22,9 +23,12 @@ router = APIRouter(prefix="/auth", tags=["Auth"])
 SECRET_KEY = os.getenv("AUTH_SECRET_KEY", "dev-only-change-this-secret-key")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
-PBKDF2_ITERATIONS = 260_000
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)
+# Set GOOGLE_CLIENT_ID in your .env file to the OAuth Client ID configured
+# in Google Cloud Console. Required for /auth/google to work.
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
+
+oauth2_scheme = HTTPBearer(auto_error=False)
 
 
 # ---------- Pydantic Schemas ----------
@@ -38,6 +42,10 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     identifier: str  # username OR email
     password: str
+
+
+class GoogleLoginRequest(BaseModel):
+    id_token: str
 
 
 class UserResponse(BaseModel):
@@ -55,31 +63,23 @@ class TokenResponse(BaseModel):
     user: UserResponse
 
 
-# ---------- Password hashing (stdlib pbkdf2 — no passlib/bcrypt version
-# conflicts to worry about) ----------
+# ---------- Password hashing (bcrypt) ----------
 
 def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS
-    ).hex()
-    return f"pbkdf2_sha256${salt}${digest}"
+    hashed = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt())
+    return hashed.decode("utf-8")
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
+def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
+    if not hashed_password:
+        # Google-only accounts have no local password to check against.
+        return False
     try:
-        algorithm, salt, digest = hashed_password.split("$", 2)
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"), hashed_password.encode("utf-8")
+        )
     except ValueError:
         return False
-
-    if algorithm != "pbkdf2_sha256":
-        return False
-
-    check = hashlib.pbkdf2_hmac(
-        "sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS
-    ).hex()
-
-    return secrets.compare_digest(check, digest)
 
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
@@ -90,7 +90,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
 
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme),
+    token: HTTPAuthorizationCredentials = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> User:
     credentials_exception = HTTPException(
@@ -100,21 +100,40 @@ def get_current_user(
     )
 
     if token is None:
+    raise credentials_exception
+
+try:
+    payload = jwt.decode(
+        token.credentials,
+        SECRET_KEY,
+        algorithms=[ALGORITHM]
+    )
+    user_id = payload.get("sub")
+
+    if user_id is None:
         raise credentials_exception
 
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        if user_id is None:
-            raise credentials_exception
-    except JWTError:
-        raise credentials_exception
+except (JWTError, ValueError):
+    raise credentials_exception
 
-    user = db.query(User).filter(User.id == int(user_id)).first()
-    if user is None:
-        raise credentials_exception
+user = db.query(User).filter(User.id == int(user_id)).first()
 
-    return user
+if user is None:
+    raise credentials_exception
+
+return user
+
+
+def _unique_username_from_email(email: str, db: Session) -> str:
+    """Derive a username from an email's local part, appending a numeric
+    suffix if that username is already taken (e.g. by a local account)."""
+    base = email.split("@")[0]
+    username = base
+    suffix = 1
+    while db.query(User).filter(User.username == username).first():
+        suffix += 1
+        username = f"{base}{suffix}"
+    return username
 
 
 # ---------- 1. Signup ----------
@@ -177,7 +196,63 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     }
 
 
-# ---------- 3. Current user (for validating a stored token) ----------
+# ---------- 3. Google Login ----------
+@router.post("/google", response_model=TokenResponse)
+def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(
+            status_code=500,
+            detail="Google login is not configured on this server.",
+        )
+
+    try:
+        idinfo = google_id_token.verify_oauth2_token(
+            payload.id_token, google_requests.Request(), GOOGLE_CLIENT_ID
+        )
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid Google ID token.")
+
+    google_id = idinfo.get("sub")
+    email = (idinfo.get("email") or "").strip().lower()
+
+    if not google_id or not email:
+        raise HTTPException(status_code=401, detail="Google token missing required claims.")
+
+    if not idinfo.get("email_verified", False):
+        raise HTTPException(status_code=401, detail="Google email is not verified.")
+
+    # 1. Existing Google-linked account
+    user = db.query(User).filter(User.google_id == google_id).first()
+
+    if not user:
+        # 2. An existing local account with the same email - link it
+        user = db.query(User).filter(User.email == email).first()
+        if user:
+            user.google_id = google_id
+        else:
+            # 3. Brand-new account
+            user = User(
+                username=_unique_username_from_email(email, db),
+                email=email,
+                hashed_password=None,
+                auth_provider="google",
+                google_id=google_id,
+            )
+            db.add(user)
+
+        db.commit()
+        db.refresh(user)
+
+    access_token = create_access_token(data={"sub": str(user.id)})
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": user,
+    }
+
+
+# ---------- 4. Current user (for validating a stored token) ----------
 @router.get("/me", response_model=UserResponse)
 def read_current_user(current_user: User = Depends(get_current_user)):
     return current_user
