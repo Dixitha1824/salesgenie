@@ -1,10 +1,12 @@
 import os
+import secrets
+import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr
 from jose import JWTError, jwt
@@ -12,7 +14,7 @@ from google.oauth2 import id_token as google_id_token
 from google.auth.transport import requests as google_requests
 
 from database.connection import get_db
-from database.models import User
+from database.models import User, PasswordResetToken
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -28,7 +30,18 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
 # in Google Cloud Console. Required for /auth/google to work.
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 
-oauth2_scheme = HTTPBearer(auto_error=False)
+# How long a password-reset token stays valid.
+RESET_TOKEN_EXPIRE_MINUTES = 30
+
+# DEVELOPMENT-ONLY: email sending isn't implemented yet, so when this is
+# "true" /auth/forgot-password includes the raw reset token directly in
+# its JSON response, purely so the flow can be tested end-to-end via
+# Swagger. Set RESET_TOKEN_DEBUG_MODE=false (or unset it) before any
+# real/production deployment — search for "DEV-ONLY" below to remove
+# this block entirely once real email sending is wired up.
+RESET_TOKEN_DEBUG_MODE = os.getenv("RESET_TOKEN_DEBUG_MODE", "true").lower() == "true"
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)
 
 
 # ---------- Pydantic Schemas ----------
@@ -46,6 +59,19 @@ class LoginRequest(BaseModel):
 
 class GoogleLoginRequest(BaseModel):
     id_token: str
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str
+    new_password: str
+
+
+class MessageResponse(BaseModel):
+    message: str
 
 
 class UserResponse(BaseModel):
@@ -89,8 +115,14 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
+def hash_reset_token(raw_token: str) -> str:
+    """SHA-256 hash of a raw reset token. Only this hash is ever stored;
+    the raw token is shown to the user exactly once and never persisted."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
 def get_current_user(
-    token: HTTPAuthorizationCredentials = Depends(oauth2_scheme),
+    token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> User:
     credentials_exception = HTTPException(
@@ -100,28 +132,21 @@ def get_current_user(
     )
 
     if token is None:
-    raise credentials_exception
-
-try:
-    payload = jwt.decode(
-        token.credentials,
-        SECRET_KEY,
-        algorithms=[ALGORITHM]
-    )
-    user_id = payload.get("sub")
-
-    if user_id is None:
         raise credentials_exception
 
-except (JWTError, ValueError):
-    raise credentials_exception
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get("sub")
+        if user_id is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
 
-user = db.query(User).filter(User.id == int(user_id)).first()
+    user = db.query(User).filter(User.id == int(user_id)).first()
+    if user is None:
+        raise credentials_exception
 
-if user is None:
-    raise credentials_exception
-
-return user
+    return user
 
 
 def _unique_username_from_email(email: str, db: Session) -> str:
@@ -256,3 +281,88 @@ def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)):
 @router.get("/me", response_model=UserResponse)
 def read_current_user(current_user: User = Depends(get_current_user)):
     return current_user
+
+
+# ---------- 5. Forgot Password ----------
+# Always returns the exact same generic message, regardless of whether the
+# email is registered, unregistered, or belongs to a Google-only account.
+# This prevents the endpoint from being used to enumerate which emails
+# have accounts (and, separately, which accounts are Google-only).
+_GENERIC_FORGOT_PASSWORD_RESPONSE = {
+    "message": "If an account with that email exists, a password reset link has been sent."
+}
+
+
+@router.post("/forgot-password", response_model=MessageResponse)
+def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+
+    # No account, or a Google-only account with no local password to reset:
+    # do nothing, but still return the generic response below so the caller
+    # can't distinguish this case from a normal, successful request.
+    if not user or user.hashed_password is None:
+        return _GENERIC_FORGOT_PASSWORD_RESPONSE
+
+    raw_token = secrets.token_urlsafe(32)
+
+    reset_token = PasswordResetToken(
+        user_id=user.id,
+        token_hash=hash_reset_token(raw_token),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES),
+        used=False,
+    )
+    db.add(reset_token)
+    db.commit()
+
+    # TODO DEV-ONLY: real email sending isn't implemented yet. Once it is,
+    # send `raw_token` via email here and delete the block below so the
+    # raw token is never returned over the API.
+    if RESET_TOKEN_DEBUG_MODE:
+        return {
+            "message": (
+                f"{_GENERIC_FORGOT_PASSWORD_RESPONSE['message']} "
+                f"[DEV-ONLY reset_token: {raw_token}]"
+            )
+        }
+
+    return _GENERIC_FORGOT_PASSWORD_RESPONSE
+
+
+# ---------- 6. Reset Password ----------
+@router.post("/reset-password", response_model=MessageResponse)
+def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)):
+    if len(payload.new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
+    token_hash = hash_reset_token(payload.token)
+    reset_token = db.query(PasswordResetToken).filter(
+        PasswordResetToken.token_hash == token_hash
+    ).first()
+
+    invalid_token_exception = HTTPException(
+        status_code=400, detail="This reset link is invalid or has expired."
+    )
+
+    if not reset_token:
+        raise invalid_token_exception
+
+    if reset_token.used:
+        raise invalid_token_exception
+
+    expires_at = reset_token.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at < datetime.now(timezone.utc):
+        raise invalid_token_exception
+
+    user = db.query(User).filter(User.id == reset_token.user_id).first()
+    if not user:
+        raise invalid_token_exception
+
+    user.hashed_password = hash_password(payload.new_password)
+    reset_token.used = True
+
+    db.commit()
+
+    return {"message": "Your password has been reset successfully."}

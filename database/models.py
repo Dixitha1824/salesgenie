@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Float
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Float, Boolean
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from database.connection import Base
@@ -410,5 +410,28 @@ class User(Base):
     # Google's stable "sub" claim, used to look up Google-authenticated
     # users. Nullable/unique so local accounts simply leave it empty.
     google_id = Column(String(255), unique=True, nullable=True, index=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+# ============================================================
+# PASSWORD RESET TOKEN
+# Separate table (not columns on User) so a user can have reset
+# history without mutating the User row, and so an old token can
+# never be reused once superseded.
+# ============================================================
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+
+    # SHA-256 hash of the raw token. The raw token itself is never stored.
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used = Column(Boolean, default=False, nullable=False)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
