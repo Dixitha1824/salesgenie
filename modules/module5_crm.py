@@ -63,6 +63,19 @@ def map_interaction_to_zoho(interaction: SalesInteraction) -> dict:
         "Related_Lead_Id": interaction.lead_id,
     }
 
+def map_lead_to_hubspot(lead: Lead) -> dict:
+    """Maps a SalesGenie Lead into a HubSpot Contact-compatible structure."""
+    return {
+        "firstname": lead.name.split(" ")[0] if lead.name else None,
+        "lastname": lead.name.split(" ")[-1] if lead.name else "Unknown",
+        "company": lead.company or "Unknown",
+        "email": lead.email,
+        "phone": lead.phone,
+        "industry": lead.industry,
+        "lifecyclestage": lead.status or "lead",
+        "notes_last_contacted": lead.notes,
+    }
+
 
 SALESFORCE_STAGE_MAP = {
     "New": "Prospecting",
@@ -79,6 +92,18 @@ ZOHO_STAGE_MAP = {
     "Converted": "Closed Won",
     "Lost": "Closed Lost",
 }
+
+HUBSPOT_STAGE_MAP = {
+    "New": "leadin",
+    "Contacted": "qualifiedtobuy",
+    "Qualified": "presentationscheduled",
+    "Converted": "closedwon",
+    "Lost": "closedlost",
+}
+
+
+def map_status_to_hubspot_stage(status: Optional[str]) -> str:
+    return HUBSPOT_STAGE_MAP.get(status, "leadin")
 
 
 def map_status_to_salesforce_stage(status: Optional[str]) -> str:
@@ -148,10 +173,14 @@ def sync_lead_to_crm(
         mapped_fields = map_lead_to_zoho(lead)
         crm_display_name = "Zoho"
 
+    elif crm_normalized == "hubspot":
+        mapped_fields = map_lead_to_hubspot(lead)
+        crm_display_name = "HubSpot"
+
     else:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported CRM '{request.crm_name}'. Use 'salesforce' or 'zoho'."
+            detail=f"Unsupported CRM '{request.crm_name}'. Use 'salesforce' or 'zoho', or 'hubspot'."
         )
 
     # Simulated sync — no real CRM API call
@@ -205,7 +234,7 @@ def preview_crm_mapping(
     else:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported CRM '{crm}'. Use 'salesforce' or 'zoho'."
+            detail=f"Unsupported CRM '{crm}'. Use 'salesforce' or 'zoho', or 'hubspot'."
         )
 
     return CRMFieldMappingResponse(
@@ -290,8 +319,18 @@ def sync_activity_to_crm(interaction_id: int, crm: str = "salesforce", db: Sessi
     elif crm_normalized == "zoho":
         mapped_fields = map_interaction_to_zoho(interaction)
         crm_display_name = "Zoho"
+    elif crm_normalized == "hubspot":
+        mapped_fields = {
+            "hs_activity_type": interaction.interaction_type,
+            "hs_meeting_title": interaction.meeting_title,
+            "hs_timestamp": interaction.meeting_date.isoformat()
+                if interaction.meeting_date else None,
+            "hs_body": interaction.interaction_notes,
+            "associated_lead_id": interaction.lead_id,
+        }
+        crm_display_name = "HubSpot"
     else:
-        raise HTTPException(status_code=400, detail=f"Unsupported CRM '{crm}'. Use 'salesforce' or 'zoho'.")
+        raise HTTPException(status_code=400, detail=f"Unsupported CRM '{crm}'. Use 'salesforce' or 'zoho', or 'hubspot'.")
 
     sync_log = CRMSyncLog(
         lead_id=interaction.lead_id,
@@ -329,8 +368,16 @@ def sync_deal_stage_to_crm(lead_id: int, crm: str = "salesforce", db: Session = 
         stage = map_status_to_zoho_stage(lead.status)
         crm_display_name = "Zoho"
         mapped_fields = {"Stage": stage, "Lead_Id": lead.id, "Source_Status": lead.status}
+    elif crm_normalized == "hubspot":
+        stage = map_status_to_hubspot_stage(lead.status)
+        crm_display_name = "HubSpot"
+        mapped_fields = {
+            "dealstage": stage,
+            "lead_id": lead.id,
+            "source_status": lead.status,
+        }
     else:
-        raise HTTPException(status_code=400, detail=f"Unsupported CRM '{crm}'. Use 'salesforce' or 'zoho'.")
+        raise HTTPException(status_code=400, detail=f"Unsupported CRM '{crm}'. Use 'salesforce' or 'zoho', 'hubspot'.")
 
     sync_log = CRMSyncLog(
         lead_id=lead.id,
