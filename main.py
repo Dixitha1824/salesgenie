@@ -7,6 +7,7 @@ from modules import module4_scoring
 from modules import module5_crm
 from modules import module5_summary
 from modules import module6_dashboard
+from modules import module6_analytics
 from modules.module7_auth import router as auth_router
 
 # Create all tables defined in models.py (if they don't already exist)
@@ -22,6 +23,7 @@ app.include_router(module4_scoring.router)
 app.include_router(module5_crm.router)
 app.include_router(module5_summary.router)
 app.include_router(module6_dashboard.router)
+app.include_router(module6_analytics.router)
 app.include_router(auth_router)
 
 @app.get("/")
