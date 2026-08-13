@@ -16,6 +16,9 @@ from google.auth.transport import requests as google_requests
 from database.connection import get_db
 from database.models import User, PasswordResetToken
 
+import smtplib
+from email.message import EmailMessage
+
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 # ---------- Config ----------
@@ -33,13 +36,45 @@ GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 # How long a password-reset token stays valid.
 RESET_TOKEN_EXPIRE_MINUTES = 30
 
+# ---------- Email (SMTP) Config ----------
+SMTP_HOST = os.getenv("SMTP_HOST")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USERNAME = os.getenv("SMTP_USERNAME")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+FRONTEND_RESET_URL = os.getenv("FRONTEND_RESET_URL", "http://localhost:5173/reset-password")
+
 # DEVELOPMENT-ONLY: email sending isn't implemented yet, so when this is
 # "true" /auth/forgot-password includes the raw reset token directly in
 # its JSON response, purely so the flow can be tested end-to-end via
 # Swagger. Set RESET_TOKEN_DEBUG_MODE=false (or unset it) before any
 # real/production deployment — search for "DEV-ONLY" below to remove
 # this block entirely once real email sending is wired up.
-RESET_TOKEN_DEBUG_MODE = os.getenv("RESET_TOKEN_DEBUG_MODE", "true").lower() == "true"
+def send_reset_email(to_email: str, raw_token: str) -> None:
+    """Sends the password reset link to the user's email via SMTP.
+    Raises on failure so the caller can decide how to handle it —
+    it never logs or returns the raw token itself."""
+    reset_link = f"{FRONTEND_RESET_URL}?token={raw_token}"
+
+    body = (
+        "Hello,\n\n"
+        "You requested to reset your SalesGenie password.\n\n"
+        "Click the link below to reset your password:\n\n"
+        f"{reset_link}\n\n"
+        "This link will expire in 30 minutes.\n\n"
+        "If you did not request this password reset, you can safely ignore this email.\n\n"
+        "Regards,\nSalesGenie Team"
+    )
+
+    message = EmailMessage()
+    message["Subject"] = "Reset your SalesGenie password"
+    message["From"] = SMTP_USERNAME
+    message["To"] = to_email
+    message.set_content(body)
+
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+        server.starttls()
+        server.login(SMTP_USERNAME, SMTP_PASSWORD)
+        server.send_message(message)
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)
 
@@ -69,6 +104,8 @@ class ResetPasswordRequest(BaseModel):
     token: str
     new_password: str
 
+class GenericAuthResponse(BaseModel):
+    message: str
 
 class MessageResponse(BaseModel):
     message: str
@@ -286,8 +323,6 @@ def read_current_user(current_user: User = Depends(get_current_user)):
 # ---------- 5. Forgot Password ----------
 # Always returns the exact same generic message, regardless of whether the
 # email is registered, unregistered, or belongs to a Google-only account.
-# This prevents the endpoint from being used to enumerate which emails
-# have accounts (and, separately, which accounts are Google-only).
 _GENERIC_FORGOT_PASSWORD_RESPONSE = {
     "message": "If an account with that email exists, a password reset link has been sent."
 }
@@ -315,16 +350,15 @@ def forgot_password(payload: ForgotPasswordRequest, db: Session = Depends(get_db
     db.add(reset_token)
     db.commit()
 
-    # TODO DEV-ONLY: real email sending isn't implemented yet. Once it is,
-    # send `raw_token` via email here and delete the block below so the
-    # raw token is never returned over the API.
-    if RESET_TOKEN_DEBUG_MODE:
-        return {
-            "message": (
-                f"{_GENERIC_FORGOT_PASSWORD_RESPONSE['message']} "
-                f"[DEV-ONLY reset_token: {raw_token}]"
-            )
-        }
+    try:
+        send_reset_email(user.email, raw_token)
+    except Exception:
+        # Email sending failed (bad SMTP config, network issue, etc).
+        # The token still exists in the database and remains valid until
+        # it expires, so this is safe to fail silently to the caller —
+        # revealing SMTP errors here would leak infrastructure details
+        # and could also confirm account existence.
+        pass
 
     return _GENERIC_FORGOT_PASSWORD_RESPONSE
 
